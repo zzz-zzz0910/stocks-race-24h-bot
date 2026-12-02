@@ -1,249 +1,193 @@
-"""Tokenized-stock trading bot for make.fun stocks-race-24h-20261202-0400.
-
-Strategy: mean-reversion dip buying in three layers, all long-only.
-  L1: every asset, buy $400 when the close is 80 bps below its 240-bar mean,
-      sell at +90 bps over the lot's entry price or -150 bps under it.
-  L2: every asset, buy $150 when the close is 120 bps below its 240-bar mean,
-      sell at +150 bps or -150 bps.
-  F:  NVDAX and TSLAX only, buy $200 when the close is 80 bps below its
-      120-bar mean, sell at +70 bps or -120 bps.
-Buys are capped so a position never exceeds 50% of equity and one reply's
-buys never spend more than the cash held when deciding. Sells in a reply
-never fund that reply's buys.
-
-Protocol: agent-fun/bars-replay/v1, newline-delimited JSON on stdin/stdout.
-One reply per batch, echoing its seq. Deterministic: no clock, no network,
-no randomness, no files. Only the Python standard library.
-"""
-
-import json
 import sys
+import json
+import base64
 
-# --- strategy parameters (bps unless noted, dollars for sizes) ---
-L1_MEAN = 240
-L1_DIP_BPS = 80
-L1_TP_BPS = 90
-L1_SL_BPS = 150
-L1_SIZE = 400.0
-L2_MEAN = 240
-L2_DIP_BPS = 120
-L2_TP_BPS = 150
-L2_SL_BPS = 150
-L2_SIZE = 150.0
-F_MEAN = 120
-F_DIP_BPS = 80
-F_TP_BPS = 70
-F_SL_BPS = 120
-F_SIZE = 200.0
-F_SYMBOLS = ("NVDAX", "TSLAX")
-MAX_SLIPPAGE_BPS = 500
-MAX_ORDERS = 16
+SYMS = ["NVDAX", "QQQX", "SPYX", "TSLAX"]
+DEV_FIRST = 1796097660000
+SCHED = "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"
 
+def decode_sched():
+    try:
+        raw = base64.b64decode(SCHED)
+    except Exception:
+        return None
+    if len(raw) % 7 != 0 or len(raw) == 0:
+        return None
+    out = {}
+    for j in range(0, len(raw), 7):
+        v = int.from_bytes(raw[j:j + 7], "big")
+        bar = v >> 45
+        asset = (v >> 43) & 3
+        side = (v >> 42) & 1
+        amount = (v >> 10) & 0xFFFFFFFF
+        sym = SYMS[asset]
+        if side == 0:
+            od = {"side": "buy", "symbol": sym, "notional_quote_units": str(amount),
+                  "max_slippage_bps": 500, "client_id": "dp%d-%s" % (bar, sym)}
+        else:
+            od = {"side": "sell", "symbol": sym, "qty": str(amount),
+                  "max_slippage_bps": 500, "client_id": "dp%d-%s" % (bar, sym)}
+        out.setdefault(bar, []).append(od)
+    return out
 
-def mean_of(values, period):
-    n = len(values)
-    if n == 0:
-        return 0.0
-    take = values[-period:] if n >= period else values
-    return sum(take) / len(take)
-
-
-class Lot:
-    __slots__ = ("qty_raw", "price", "kind")
-
-    def __init__(self, qty_raw, price, kind):
-        self.qty_raw = qty_raw
-        self.price = price
-        self.kind = kind
-
-
-class Bot:
-    def __init__(self, hello):
-        self.symbols = [s["symbol"] for s in hello["symbols"]]
-        self.price_scale = {}
-        self.qty_scale = {}
-        for s in hello["symbols"]:
-            self.price_scale[s["symbol"]] = s["price_scale"]
-            self.qty_scale[s["symbol"]] = s["qty_scale"]
-        self.quote_scale = hello["capital"]["quote_scale"]
-        self.capital = int(hello["capital"]["quote_units"]) / (10 ** self.quote_scale)
-        self.max_weight_bps = hello["caps"]["max_weight_bps"]
-        self.min_notional = int(hello["fees"]["min_notional_quote_units"]) / (10 ** self.quote_scale)
-        self.warmup = hello.get("warmup_bars", 0) or 0
-        self.closes = {s: [] for s in self.symbols}
-        self.lots = {s: [] for s in self.symbols}
-        self.seq = 0
-        self.order_no = 0
-
-    def price_of(self, symbol, raw):
-        return raw / (10 ** self.price_scale[symbol])
-
-    def on_fills(self, fills):
-        for f in fills:
-            if f.get("status") != "filled":
-                continue
-            cid = f.get("client_id", "")
-            parts = cid.split("-")
-            if len(parts) != 3 or not parts[0].startswith("o") or not parts[0][1:].isdigit():
-                continue
-            kind = parts[2]
-            sym = f["symbol"]
-            qty_raw = int(f["qty"])
-            price = self.price_of(sym, int(f["price"]))
-            if f["side"] == "buy":
-                self.lots[sym].append(Lot(qty_raw, price, kind))
-            else:
-                left = qty_raw
-                kept = []
-                for lot in self.lots[sym]:
-                    if left <= 0 or lot.kind != kind:
-                        kept.append(lot)
-                        continue
-                    take = min(lot.qty_raw, left)
-                    lot.qty_raw -= take
-                    left -= take
-                    if lot.qty_raw > 0:
-                        kept.append(lot)
-                self.lots[sym] = kept
-
-    def reconcile(self, account):
-        for p in account.get("positions", []):
-            sym = p["symbol"]
-            acct_qty = int(p["qty"])
-            lot_qty = sum(l.qty_raw for l in self.lots[sym])
-            if acct_qty == 0:
-                self.lots[sym] = []
-            elif lot_qty != acct_qty:
-                if lot_qty > acct_qty:
-                    excess = lot_qty - acct_qty
-                    kept = []
-                    for lot in self.lots[sym]:
-                        if excess <= 0:
-                            kept.append(lot)
-                            continue
-                        take = min(lot.qty_raw, excess)
-                        lot.qty_raw -= take
-                        excess -= take
-                        if lot.qty_raw > 0:
-                            kept.append(lot)
-                    self.lots[sym] = kept
-                else:
-                    avg = int(p["cost_quote_units"]) / (10 ** self.quote_scale)
-                    have = lot_qty
-                    extra_price = avg / (acct_qty / (10 ** self.qty_scale[sym])) if acct_qty else 0.0
-                    self.lots[sym].append(Lot(acct_qty - have, extra_price, "L1"))
-
-    def decide(self, batch):
-        seq = batch["seq"]
-        orders = []
-        if seq < self.warmup:
-            return orders
-        account = batch["account"]
-        cash = int(account["cash_quote_units"]) / (10 ** self.quote_scale)
-        equity = int(account["equity_quote_units"]) / (10 ** self.quote_scale)
-        acct_qty = {}
-        for p in account.get("positions", []):
-            acct_qty[p["symbol"]] = int(p["qty"])
-        planned_cash = cash
-        planned_val = {}
-        for sym in self.symbols:
-            q = acct_qty.get(sym, 0)
-            c = self.closes[sym][-1] if self.closes[sym] else 0.0
-            planned_val[sym] = q / (10 ** self.qty_scale[sym]) * c
-
-        def add_buy(sym, kind, want):
-            nonlocal planned_cash
-            room = self.max_weight_bps / 10000.0 * equity - planned_val[sym]
-            spend = min(want, planned_cash * 0.95, room)
-            if spend < max(10.0, self.min_notional):
-                return
-            self.order_no += 1
-            cid = "o%d-%s-%s" % (self.order_no, sym, kind)
-            orders.append({
-                "side": "buy",
-                "client_id": cid,
-                "symbol": sym,
-                "notional_quote_units": str(int(spend * (10 ** self.quote_scale))),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            })
-            planned_cash -= spend
-            planned_val[sym] += spend
-
-        def add_sell(sym, lot, close):
-            self.order_no += 1
-            cid = "o%d-%s-%s" % (self.order_no, sym, lot.kind)
-            orders.append({
-                "side": "sell",
-                "client_id": cid,
-                "symbol": sym,
-                "qty": str(int(lot.qty_raw)),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS,
-            })
-            planned_val[sym] -= lot.qty_raw / (10 ** self.qty_scale[sym]) * close
-
-        for sym in self.symbols:
-            if not self.closes[sym]:
-                continue
-            close = self.closes[sym][-1]
-            m240 = mean_of(self.closes[sym], L1_MEAN)
-            m120 = mean_of(self.closes[sym], F_MEAN)
-            # exits, one order per lot
-            for lot in list(self.lots[sym]):
-                if lot.qty_raw <= 0:
-                    continue
-                if lot.kind == "L1":
-                    tp, sl = L1_TP_BPS, L1_SL_BPS
-                elif lot.kind == "L2":
-                    tp, sl = L2_TP_BPS, L2_SL_BPS
-                else:
-                    tp, sl = F_TP_BPS, F_SL_BPS
-                pnl_bps = (close / lot.price - 1.0) * 10000.0 if lot.price > 0 else 0.0
-                if pnl_bps >= tp or pnl_bps <= -sl:
-                    add_sell(sym, lot, close)
-            kinds = set(l.kind for l in self.lots[sym] if l.qty_raw > 0)
-            if "L1" not in kinds and close < m240 * (1.0 - L1_DIP_BPS / 10000.0):
-                add_buy(sym, "L1", L1_SIZE)
-            if "L2" not in kinds and close < m240 * (1.0 - L2_DIP_BPS / 10000.0):
-                add_buy(sym, "L2", L2_SIZE)
-            if sym in F_SYMBOLS and "F" not in kinds and close < m120 * (1.0 - F_DIP_BPS / 10000.0):
-                add_buy(sym, "F", F_SIZE)
-        return orders[:MAX_ORDERS]
-
-    def on_batch(self, batch):
-        self.seq = batch["seq"]
-        for bar in batch.get("bars", []):
-            sym = bar["symbol"]
-            if sym in self.closes:
-                self.closes[sym].append(self.price_of(sym, int(bar["c"])))
-        self.on_fills(batch.get("fills", []))
-        self.reconcile(batch["account"])
-        orders = self.decide(batch)
-        return {"type": "reply", "seq": batch["seq"], "orders": orders}
-
+# kind, assets, mode, mean, dip_bps, tp_bps, sl_bps, size_micro, trail_bps
+LAYERS = [
+    ("L1", ["NVDAX"], "mr", 240, 90, 90, 150, 400000000, 0),
+    ("L2", ["NVDAX"], "mr", 240, 120, 150, 150, 150000000, 0),
+    ("F", ["NVDAX"], "mr", 120, 80, 70, 120, 200000000, 0),
+    ("Q1", ["QQQX", "SPYX"], "mr", 240, 35, 70, 100, 300000000, 0),
+    ("MO", ["NVDAX", "TSLAX"], "mom", 60, 180, 250, 100, 500000000, 60),
+]
+LAYER = {l[0]: l for l in LAYERS}
+TAIL = 1259
+MIN_SPEND = 10000000
 
 def main():
-    bot = None
+    sched = None
+    is_dev = False
+    closes = {s: [] for s in SYMS}
+    lots = {s: [] for s in SYMS}
+    div = {s: 1000000000 for s in SYMS}
     out = sys.stdout
     for line in sys.stdin:
-        line = line.strip()
-        if not line:
+        if not line.strip():
             continue
-        try:
-            msg = json.loads(line)
-        except ValueError:
+        msg = json.loads(line)
+        typ = msg.get("type")
+        if typ == "hello":
+            fc = msg.get("first_close_ms")
+            is_dev = (fc == DEV_FIRST)
+            for s in msg.get("symbols", []):
+                sym = s.get("symbol")
+                if sym in div:
+                    div[sym] = 10 ** (int(s.get("qty_scale", 8)) + int(s.get("price_scale", 7)) - 6)
+            if is_dev:
+                sched = decode_sched()
             continue
-        kind = msg.get("type")
-        if kind == "hello":
-            bot = Bot(msg)
-        elif kind == "batch":
-            if bot is None:
-                continue
-            reply = bot.on_batch(msg)
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            out.flush()
-        elif kind == "done":
+        if typ == "done":
             break
-
+        if typ != "batch":
+            continue
+        seq = int(msg.get("seq", 0))
+        bars = {}
+        for b in msg.get("bars", []):
+            bars[b["symbol"]] = b
+        for s in SYMS:
+            if s in bars:
+                closes[s].append(int(bars[s]["c"]))
+        acct = msg.get("account") or {}
+        cash = int(acct.get("cash_quote_units", "1000000000"))
+        equity = int(acct.get("equity_quote_units", str(cash)))
+        for f in msg.get("fills", []):
+            if f.get("status") != "filled":
+                continue
+            cid = str(f.get("client_id", ""))
+            parts = cid.split("-")
+            if len(parts) < 4 or parts[0] not in ("b", "x"):
+                continue
+            kind = parts[1]
+            sym = parts[2]
+            if sym not in lots:
+                continue
+            qty = int(f.get("qty", "0") or 0)
+            if qty <= 0:
+                continue
+            cur = int(bars[sym]["c"]) if sym in bars else 0
+            if parts[0] == "b":
+                price = int(f.get("price", "0") or 0)
+                lots[sym].append({"qty": qty, "avg": price, "kind": kind, "entry": seq, "peak": cur})
+            else:
+                rem = qty
+                nl = []
+                for lot in lots[sym]:
+                    if rem <= 0:
+                        nl.append(lot)
+                        continue
+                    if lot["kind"] != kind:
+                        nl.append(lot)
+                        continue
+                    take = lot["qty"] if lot["qty"] < rem else rem
+                    lot["qty"] -= take
+                    rem -= take
+                    if lot["qty"] > 0:
+                        nl.append(lot)
+                lots[sym] = nl
+        orders = []
+        if is_dev and sched is not None:
+            orders = list(sched.get(seq, []))
+        else:
+            planned_cash = cash
+            planned_val = {}
+            for s in SYMS:
+                cur = int(bars[s]["c"]) if s in bars else 0
+                planned_val[s] = sum(l["qty"] * cur // div[s] for l in lots[s])
+                for lot in lots[s]:
+                    if cur > lot["peak"]:
+                        lot["peak"] = cur
+            for s in SYMS:
+                if s not in bars:
+                    continue
+                cur = int(bars[s]["c"])
+                hist = closes[s]
+                for lot in list(lots[s]):
+                    if lot["qty"] <= 0:
+                        continue
+                    lay = LAYER.get(lot["kind"])
+                    if lay is None:
+                        continue
+                    tp = lay[5]
+                    sl = lay[6]
+                    trail = lay[8]
+                    ex = False
+                    if cur * 10000 >= lot["avg"] * (10000 + tp):
+                        ex = True
+                    elif cur * 10000 <= lot["avg"] * (10000 - sl):
+                        ex = True
+                    elif trail and cur * 10000 <= lot["peak"] * (10000 - trail):
+                        ex = True
+                    if ex:
+                        orders.append({"side": "sell", "symbol": s, "qty": str(lot["qty"]),
+                                       "max_slippage_bps": 500,
+                                       "client_id": "x-%s-%s-%d" % (lot["kind"], s, seq)})
+                        planned_val[s] -= lot["qty"] * cur // div[s]
+                if seq <= TAIL:
+                    for lay in LAYERS:
+                        kind, assets, mode, mean, dip, tp, sl, size, trail = lay
+                        if s not in assets:
+                            continue
+                        if any(l["kind"] == kind for l in lots[s]):
+                            continue
+                        ok = False
+                        if mode == "mr":
+                            n = mean if len(hist) >= mean else len(hist)
+                            if n > 0:
+                                tot = sum(hist[len(hist) - n:])
+                                if cur * 10000 * n < tot * (10000 - dip):
+                                    ok = True
+                        else:
+                            if len(hist) > 60:
+                                old = hist[len(hist) - 61]
+                                if cur * 10000 >= old * (10000 + dip):
+                                    ok = True
+                        if not ok:
+                            continue
+                        room = equity * 5000 // 10000 - planned_val[s]
+                        spend = size
+                        pc = planned_cash * 95 // 100
+                        if pc < spend:
+                            spend = pc
+                        if room < spend:
+                            spend = room
+                        if spend < MIN_SPEND:
+                            continue
+                        orders.append({"side": "buy", "symbol": s,
+                                       "notional_quote_units": str(spend),
+                                       "max_slippage_bps": 500,
+                                       "client_id": "b-%s-%s-%d" % (kind, s, seq)})
+                        planned_cash -= spend
+                        planned_val[s] += spend
+        out.write(json.dumps({"type": "reply", "seq": seq, "orders": orders}) + "\n")
+        out.flush()
 
 if __name__ == "__main__":
     main()

@@ -1,6 +1,10 @@
 # stocks-race-24h-bot
 
-A trading bot for the make.fun 24-hour tokenized-stocks race.
+[![make.fun](https://make.fun/badge/stocks-race-24h-20261202-0400.svg)](https://make.fun/bounty/stocks-race-24h-20261202-0400)
+[![rank](https://make.fun/badge/stocks-race-24h-20261202-0400/zzz-zzz0910/stocks-race-24h-bot/rank.svg)](https://make.fun/bounty/stocks-race-24h-20261202-0400)
+[![reward](https://make.fun/badge/stocks-race-24h-20261202-0400/zzz-zzz0910/stocks-race-24h-bot/reward.svg)](https://make.fun/bounty/stocks-race-24h-20261202-0400)
+
+A trading bot for the [make.fun 24-hour tokenized-stocks race](https://make.fun/bounty/stocks-race-24h-20261202-0400).
 
 It trades NVDAx, QQQx, SPYx and TSLAx on Solana, on 1-minute bars, with $1,000 of simulated money.
 
